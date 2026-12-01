@@ -1,0 +1,39 @@
+# Environment and database credentials
+.env
+.env.*
+!.env.example
+database.php
+config/database.php
+config/app.php
+
+# Database backups and archives
+*.sql
+*.sql.gz
+*.zip
+*.bak
+*.log
+
+# Private uploaded files and runtime data
+uploads/
+storage/
+cache/
+tmp/
+
+# Temporary diagnostic and setup scripts
+check_db_path.php
+check_files.php
+setup_admin.php
+generate_hash.php
+hashgen.php
+
+# Temporary files
+index2.h
+index2.ht
+files for your website should be uploaded here!
+
+# Operating system and editor files
+.DS_Store
+.idea/
+.vscode/
+modules/reference_library/*.textClipping
+modules/working_papers/delete_reached.txt
