@@ -119,7 +119,7 @@ $charts = [
             <p>Current position across engagements, risks and findings.</p>
         </div>
         <?php if ($isAdmin): ?>
-        <a href="/modules/users/create_user.php" class="dash-btn">
+        <a href="/audit_erp/modules/users/create_user.php" class="dash-btn">
             <i class="bi bi-person-plus" aria-hidden="true"></i> Create user
         </a>
         <?php endif; ?>

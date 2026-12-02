@@ -206,7 +206,7 @@ require_once __DIR__ . '/../../includes/header-1.php';
         <h4 class="user-title mb-1">User Management</h4>
         <small class="text-muted">Create, edit and manage system users.</small>
     </div>
-    <a href="/modules/dashboard/index.php" class="btn btn-sm btn-outline-secondary">← Dashboard</a>
+    <a href="/audit_erp/modules/dashboard/index.php" class="btn btn-sm btn-outline-secondary">← Dashboard</a>
 </div>
 
 <!-- ALERTS -->

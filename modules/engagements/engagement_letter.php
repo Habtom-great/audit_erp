@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 /**
  * ============================================================
- * KG Certified Audit Firm
+ * HAB IT Solutions (c) 2026
  * File: modules/engagements/engagement_letter.php
  * Purpose: Generate, print (A4/PDF), and download (.doc)
  *          ISA 210 / ISQM 1 client engagement letters for

@@ -11,34 +11,41 @@ declare(strict_types=1);
  *          A4 / PDF-ready Team Assignment Sheet (ISQM 1 / ISA 220).
  * ============================================================
  */
-
 error_reporting(E_ALL);
 ini_set('display_errors', '0');
 ini_set('log_errors', '1');
 
-if (session_status() === PHP_SESSION_NONE) {
-    session_start();
-}
-
-require_once __DIR__ . '/../../config/database.php';
 require_once __DIR__ . '/../../includes/auth.php';
 require_login();
 
-if (!isset($conn) && isset($pdo)) {
-    $conn = $pdo;
-}
-if (!($conn instanceof PDO)) {
+require_once __DIR__ . '/../../config/database.php';
+require_once __DIR__ . '/../../includes/access_control.php';
+
+if (!isset($conn) || !($conn instanceof PDO)) {
+    error_log('HAB IT Solutions assign_team: Database connection unavailable.');
     http_response_code(500);
-    exit('Database connection not initialized.');
+    exit('Database connection error. Please contact the administrator.');
 }
 $conn->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+
+$canViewTeam = !function_exists('kg_has_permission')
+    || kg_has_permission('engagements', 'view')
+    || kg_has_permission('engagement_team', 'view');
+if (!$canViewTeam) {
+    http_response_code(403);
+    exit('Access denied. You do not have permission to view engagement teams.');
+}
+$canEditTeam = !function_exists('kg_has_permission')
+    || kg_has_permission('engagements', 'edit')
+    || kg_has_permission('engagements', 'create')
+    || kg_has_permission('engagement_team', 'edit');
 
 $firmName = 'HAB IT Solutions';
 $firmSubtitle = 'Audit & Assurance Quality Management (ISQM 1 / ISA 220)';
 
 function hab_e($v): string
 {
-    return htmlspecialchars((string)($v ?? ''), ENT_QUOTES, 'UTF-8');
+    return htmlspecialchars((string)($v ?? ''), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 }
 
 function hab_parse_hours($val): ?float
@@ -59,10 +66,7 @@ function hab_parse_hours($val): ?float
 function hab_fmt_hours($val): string
 {
     $num = hab_parse_hours($val);
-    if ($num === null) {
-        return '—';
-    }
-    return number_format($num, 1);
+    return $num === null ? '—' : number_format($num, 1);
 }
 
 function hab_get_csrf_token(): string
@@ -99,19 +103,25 @@ function hab_firm_logo_markup(bool $embedDataUri = false): string
          . '<circle cx="19" cy="19" r="3.2" fill="#38bdf8"/>'
          . '</svg>';
 }
-
 function hab_has_table(PDO $db, string $tableName): bool
 {
-    try {
-        $stmt = $db->prepare('SHOW TABLES LIKE ?');
-        $stmt->execute([$tableName]);
-        return (bool)$stmt->fetchColumn();
-    } catch (Throwable $e) {
-        error_log('HAB IT Solutions table check error (' . $tableName . '): ' . $e->getMessage());
+    if (preg_match('/^[A-Za-z0-9_]+$/', $tableName) !== 1) {
         return false;
     }
+    try {
+        $db->query("SELECT 1 FROM `{$tableName}` LIMIT 1");
+        return true;
+    } catch (Throwable $e) {
+        try {
+            $stmt = $db->prepare('SHOW TABLES LIKE ?');
+            $stmt->execute([$tableName]);
+            return (bool)$stmt->fetchColumn();
+        } catch (Throwable $inner) {
+            error_log('HAB IT Solutions table check error (' . $tableName . '): ' . $inner->getMessage());
+            return false;
+        }
+    }
 }
-
 /**
  * @return array<string, string> lowercase_col => actual_col_name
  */
@@ -273,7 +283,9 @@ if (!isset($_SESSION['hab_sheet_texts'][$engagementId])) {
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && $hasTeamTable && $colTeamId && $colEngId && $colUserId && $colRole) {
     $postedToken = (string)($_POST['csrf_token'] ?? '');
-    if ($postedToken === '' || !hash_equals($csrfToken, $postedToken)) {
+    if (!$canEditTeam) {
+        $errors[] = 'You do not have permission to modify engagement team assignments.';
+    } elseif ($postedToken === '' || !hash_equals($csrfToken, $postedToken)) {
         $_SESSION['hab_csrf_token'] = bin2hex(random_bytes(32));
         $csrfToken = $_SESSION['hab_csrf_token'];
         $errors[] = 'Session form token refreshed. Please submit your action again.';
@@ -620,6 +632,14 @@ $refDisplay = !empty($engagement['engagement_ref'])
     ? (string)$engagement['engagement_ref']
     : ('ENG-' . (int)($engagement['audit_year'] ?: date('Y')) . '-' . str_pad((string)$engagementId, 6, '0', STR_PAD_LEFT));
 
+$totalAllocatedHours = 0.0;
+foreach ($teamRows as $tr) {
+    $hVal = hab_parse_hours($tr['allocated_hours'] ?? null);
+    if ($hVal !== null) {
+        $totalAllocatedHours += $hVal;
+    }
+}
+
 if (isset($_GET['download']) && $_GET['download'] === 'sheet') {
     $safeSlug = preg_replace('/[^A-Za-z0-9_-]+/', '_', $refDisplay);
     $dlLogo = hab_firm_logo_markup(true);
@@ -665,484 +685,392 @@ if (isset($_GET['download']) && $_GET['download'] === 'sheet') {
     $listForSheet = $leaderRow ? array_merge([$leaderRow], $subordinateMembers) : $teamRows;
     $n = 1;
     $sheetTotalHrs = 0.0;
-    foreach ($listForSheet as $m) {
-        $mHrs = hab_parse_hours($m['allocated_hours'] ?? null);
-        if ($mHrs !== null) {
-            $sheetTotalHrs += $mHrs;
+    if (!$listForSheet) {
+        echo '<tr><td colspan="7" style="text-align:center;color:#64748b;">No team members assigned yet.</td></tr>';
+    } else {
+        foreach ($listForSheet as $m) {
+            $mHrs = hab_parse_hours($m['allocated_hours'] ?? null);
+            if ($mHrs !== null) {
+                $sheetTotalHrs += $mHrs;
+            }
+            $indepLabel = !empty($m['independence_confirmed']) ? 'Confirmed' : 'Pending';
+            $sigLabel = !empty($m['member_signed']) ? ('Signed' . (!empty($m['signed_date']) ? ' (' . $m['signed_date'] . ')' : '')) : 'Pending';
+            $sigLine = !empty($m['member_signed']) ? 'Signed on file' : '_____________________';
+            echo '<tr><td>' . ($n++) . '</td><td><strong>' . hab_e($m['member_name']) . '</strong>' . (!empty($m['is_team_leader']) ? ' [Leader]' : '') . '</td>';
+            echo '<td>' . hab_e($m['engagement_role']) . '</td><td>' . hab_e(hab_fmt_hours($mHrs)) . '</td>';
+            echo '<td>' . hab_e($indepLabel) . '</td><td>' . hab_e($sigLabel) . '</td><td>' . hab_e($sigLine) . '</td></tr>';
         }
-        $sigLabel = !empty($m['member_signed']) ? ('Signed' . (!empty($m['signed_date']) ? ' (' . $m['signed_date'] . ')' : '')) : 'Pending';
-        $sigLine = !empty($m['member_signed']) ? 'Signed on file' : '_____________________';
-        echo '<tr><td>' . ($n++) . '</td><td><strong>' . hab_e($m['member_name']) . '</strong>' . (!empty($m['is_team_leader']) ? ' [Leader]' : '') . '</td>';
-        echo '<td>' . hab_e($m['engagement_role']) . '</td><td>' . hab_e(hab_fmt_hours($mHrs)) . '</td>';
-        echo '<td>' . (!empty($m['independence_confirmed']) ? 'Yes' : 'No') . '</td><td>' . hab_e($sigLabel) . '</td><td>' . $sigLine . '</td></tr>';
+        echo '<tr><td colspan="3" style="text-align:right;font-weight:700;background:#f8fafc;">Total Allocated Hours:</td>';
+        echo '<td style="font-weight:700;background:#f8fafc;">' . hab_e(number_format($sheetTotalHrs, 1)) . '</td><td colspan="3" style="background:#f8fafc;"></td></tr>';
     }
-    echo '<tr><td colspan="3"><strong>Total Planned Hours</strong></td><td><strong>' . hab_e(number_format($sheetTotalHrs, 1)) . '</strong></td><td colspan="3"></td></tr>';
-    echo '</tbody></table></div></body></html>';
+    echo '</tbody></table>';
+    echo '<div class="sec">Quality Management Authorization &amp; Approval</div>';
+    echo '<table><thead><tr><th style="width:34%;">Authority Role</th><th style="width:33%;">Name</th><th style="width:33%;">Signature &amp; Date</th></tr></thead><tbody>';
+    echo '<tr><td>Team Leader / Engagement Manager</td><td>' . hab_e($teamLeaderName) . '</td><td>___________________________</td></tr>';
+    echo '<tr><td>Engagement Partner</td><td>' . hab_e($partnerName) . '</td><td>___________________________</td></tr>';
+    echo '</tbody></table>';
+    echo '<div style="font-size:10px;color:#64748b;margin-top:8px;">Generated by ' . hab_e($firmName) . ' on ' . date('Y-m-d H:i') . '</div>';
+    echo '</div></body></html>';
     exit;
 }
 
-$totalHours = 0.0;
-$indepCount = 0;
-$signedCount = 0;
-foreach ($teamRows as $r) {
-    $rHrs = hab_parse_hours($r['allocated_hours'] ?? null);
-    if ($rHrs !== null) {
-        $totalHours += $rHrs;
-    }
-    if (!empty($r['independence_confirmed'])) {
-        $indepCount++;
-    }
-    if (!empty($r['member_signed'])) {
-        $signedCount++;
-    }
-}
-
-$pageLogoMarkup = hab_firm_logo_markup(false);
-
-$pageTitle = 'Assign Engagement Team';
+$pageTitle = 'HAB IT Solutions — Engagement Team Assignment';
 require_once __DIR__ . '/../../includes/header-1.php';
 ?>
-
 <style>
-.eng-team { width: 100%; max-width: 980px; margin: 0 auto; font-size: 12.5px; color: #1e293b; }
-.eng-team .eng-title { font-size: 16px; font-weight: 700; color: #0f1f38; margin: 0; }
-.eng-team .card { border: 1px solid #dfe5ee; border-radius: 6px; background: #fff; margin-bottom: 10px; }
-.eng-team .card-header { font-size: 11.5px; font-weight: 700; color: #0f1f38; background: #fafbfd; border-bottom: 1px solid #e6ebf2; padding: 7px 12px; }
-.eng-team .card-body { padding: 10px 12px; }
-.eng-team .field-label { display: block; color: #475569; font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .03em; margin-bottom: 3px; }
-.eng-team .required-mark { color: #b42318; }
-.eng-team input[type="date"].eng-date { width: 148px; max-width: 100%; padding-left: 7px; padding-right: 7px; font-variant-numeric: tabular-nums; }
-.eng-team .eng-num { width: 95px; max-width: 100%; font-variant-numeric: tabular-nums; }
-.eng-team .kpi-strip { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; }
-.eng-team .kpi-item strong { color: #0f1f38; }
-.eng-team .clause-item { border: 1px solid #e6ebf2; border-radius: 5px; padding: 6px 9px; background: #fafbfd; margin-bottom: 6px; font-size: 11.5px; }
-.eng-team .table th { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .03em; color: #475569; background: #fafbfd; }
-.eng-team .table td { vertical-align: middle; font-variant-numeric: tabular-nums; }
-.eng-team .btn-sm { font-size: 11.5px; padding: 4px 8px; border-radius: 5px; }
-.eng-team .btn-save { background: #0f1f38; border-color: #0f1f38; color: #fff; }
-.eng-team .btn-save:hover { background: #1b2f4f; border-color: #1b2f4f; color: #fff; }
-.eng-team .print-firm-banner { display: none; }
-
-@page { size: A4 portrait; margin: 12mm; }
-@media print {
-    .no-print, .sidebar, .kg1-sidebar, nav, header, footer, .btn { display: none !important; }
-    body, .kg1-content, .eng-team {
-        width: 100% !important;
-        max-width: 100% !important;
-        margin: 0 !important;
-        padding: 0 !important;
-        font-size: 12px !important;
-        line-height: 1.45 !important;
-        background: #fff !important;
-    }
-    .eng-team .print-firm-banner {
-        display: flex !important;
-        align-items: center;
-        gap: 10px;
-        border-bottom: 2px solid #0f1f38;
-        padding-bottom: 8px;
-        margin-bottom: 9px;
-    }
-    .eng-team .print-firm-name { font-size: 16px !important; font-weight: 700; color: #0f1f38; }
-    .eng-team .print-firm-sub { font-size: 11px !important; color: #475569; }
-    .eng-team .eng-title { font-size: 15.5px !important; }
-    .eng-team .kpi-strip { font-size: 12px !important; }
-    .eng-team .card { border: 1px solid #94a3b8 !important; border-radius: 4px !important; margin-bottom: 8px !important; box-shadow: none !important; }
-    .eng-team .card-header { padding: 6px 10px !important; font-size: 11.5px !important; background: #f1f5f9 !important; }
-    .eng-team .card-body { padding: 8px 10px !important; }
-    .eng-team .clause-item { padding: 5px 8px !important; margin-bottom: 5px !important; font-size: 11px !important; }
-    .eng-team .table th, .eng-team .table td { padding: 5px 7px !important; font-size: 11px !important; }
-    .print-only { display: block !important; }
-    th.print-only, td.print-only { display: table-cell !important; }
-}
-.print-only { display: none; }
-th.print-only, td.print-only { display: none; }
+.at-wrap{max-width:1420px;margin:auto;padding:16px 12px 36px;font-size:13.5px}
+.at-hero{background:linear-gradient(135deg,#0f1f38 0%,#1e3a5f 100%);color:#fff;border-radius:12px;padding:20px 24px;margin-bottom:18px;box-shadow:0 4px 14px rgba(15,31,56,.14)}
+.at-card{background:#fff;border:1px solid #cbd5e1;border-radius:10px;margin-bottom:18px;box-shadow:0 1px 4px rgba(15,23,42,.04);overflow:hidden}
+.at-card-h{background:#f8fafc;border-bottom:1px solid #e2e8f0;padding:11px 16px;font-weight:700;color:#0f1f38;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+.at-card-b{padding:16px}
+.at-meta{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:14px}
+.at-meta-item{background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.18);border-radius:8px;padding:8px 12px}
+.at-meta-item small{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#cbd5e1}
+.at-meta-item strong{font-size:13.5px;color:#fff}
+@media(max-width:900px){.at-meta{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media print{.no-print,.sidebar,.navbar{display:none!important}.at-wrap{padding:0;max-width:100%}}
 </style>
 
-<div class="eng-team">
-    <div class="print-firm-banner">
-        <?= $pageLogoMarkup ?>
-        <div>
-            <div class="print-firm-name"><?= hab_e($firmName) ?></div>
-            <div class="print-firm-sub"><?= hab_e($firmSubtitle) ?></div>
-        </div>
-    </div>
-
-    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
-        <div>
-            <h2 class="eng-title"><i class="bi bi-people text-primary me-1"></i>Engagement Team &amp; Sign-Off Sheet</h2>
-            <div class="text-muted small">
-                <code><?= hab_e($refDisplay) ?></code> —
-                <?= hab_e(($engagement['company_name'] ?? '') !== '' ? $engagement['company_name'] : 'Client') ?> (<?= hab_e($engagement['audit_year'] ?? '') ?>)
+<div class="at-wrap">
+    <div class="at-hero">
+        <div class="d-flex justify-content-between align-items-start flex-wrap gap-3">
+            <div class="d-flex align-items-center gap-3">
+                <?= hab_firm_logo_markup(false) ?>
+                <div>
+                    <div class="small text-uppercase fw-semibold text-info"><?= hab_e($firmSubtitle) ?></div>
+                    <h2 class="h4 fw-bold mb-1">Engagement Team Assignment &amp; Sign-Off Sheet</h2>
+                    <div class="small text-white-50">
+                        Ref: <strong class="text-white"><?= hab_e($refDisplay) ?></strong> ·
+                        Client: <strong class="text-white"><?= hab_e((string)($engagement['company_name'] ?? 'N/A')) ?></strong>
+                    </div>
+                </div>
+            </div>
+            <div class="d-flex gap-2 flex-wrap no-print">
+                <a href="engagements.php" class="btn btn-outline-light btn-sm"><i class="bi bi-arrow-left me-1"></i>Engagements</a>
+                <a href="assign_team.php?id=<?= $engagementId ?>&download=sheet" class="btn btn-light btn-sm fw-semibold text-dark">
+                    <i class="bi bi-download me-1"></i>Download Sheet (A4 / PDF)
+                </a>
+                <button type="button" class="btn btn-info btn-sm fw-semibold text-dark" onclick="window.print()">
+                    <i class="bi bi-printer me-1"></i>Print
+                </button>
             </div>
         </div>
-        <div class="d-flex gap-1.5 flex-wrap no-print">
-            <button type="button" onclick="window.print();" class="btn btn-outline-dark btn-sm">
-                <i class="bi bi-printer"></i> Print / Save PDF
-            </button>
-            <a href="assign_team.php?id=<?= (int)$engagementId ?>&download=sheet" class="btn btn-outline-secondary btn-sm">
-                <i class="bi bi-download"></i> Download Sheet
-            </a>
-            <a href="view_engagement.php?id=<?= (int)$engagementId ?>" class="btn btn-outline-secondary btn-sm">
-                <i class="bi bi-eye"></i> View
-            </a>
-            <a href="engagements.php" class="btn btn-outline-secondary btn-sm">
-                <i class="bi bi-arrow-left"></i> List
-            </a>
+
+        <div class="at-meta">
+            <div class="at-meta-item">
+                <small>Engagement Title</small>
+                <strong><?= hab_e((string)($engagement['engagement_title'] ?? 'N/A')) ?></strong>
+            </div>
+            <div class="at-meta-item">
+                <small>Lead Partner</small>
+                <strong><?= hab_e($partnerName) ?></strong>
+            </div>
+            <div class="at-meta-item">
+                <small>Assigned Team Leader</small>
+                <strong><?= hab_e($teamLeaderName) ?></strong>
+            </div>
+            <div class="at-meta-item">
+                <small>Team Size / Budget Hours</small>
+                <strong><?= count($teamRows) ?> Members · <?= hab_e(number_format($totalAllocatedHours, 1)) ?> hrs</strong>
+            </div>
         </div>
     </div>
 
     <?php if ($flash): ?>
-        <div class="alert alert-<?= hab_e($flash['type']) ?> py-1.5 mb-2 no-print"><?= hab_e($flash['message']) ?></div>
+        <div class="alert alert-<?= hab_e($flash['type']) ?> alert-dismissible fade show">
+            <?= hab_e($flash['message']) ?>
+            <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+        </div>
     <?php endif; ?>
 
     <?php if ($errors): ?>
-        <div class="alert alert-danger py-1.5 mb-2 no-print">
-            <strong>Please resolve the following:</strong>
-            <ul class="mb-0 mt-1 ps-3">
-                <?php foreach ($errors as $error): ?><li><?= hab_e($error) ?></li><?php endforeach; ?>
+        <div class="alert alert-danger">
+            <strong>Please review the following:</strong>
+            <ul class="mb-0 mt-1">
+                <?php foreach ($errors as $err): ?>
+                    <li><?= hab_e($err) ?></li>
+                <?php endforeach; ?>
             </ul>
         </div>
     <?php endif; ?>
 
-    <div class="card">
-        <div class="card-body py-2">
-            <div class="kpi-strip">
-                <div class="kpi-item">Engagement: <strong><?= hab_e($engagement['engagement_title'] ?? '') ?></strong></div>
-                <div class="kpi-item">Lead Partner: <strong><?= hab_e($partnerName) ?></strong></div>
-                <div class="kpi-item">Team Leader: <strong><?= hab_e($teamLeaderName) ?></strong></div>
-                <div class="kpi-item">Team Size: <strong><?= count($teamRows) ?></strong></div>
-                <div class="kpi-item">Hours: <strong><?= hab_e(number_format($totalHours, 1)) ?></strong></div>
-                <div class="kpi-item">Indep.: <strong><?= $indepCount ?> / <?= count($teamRows) ?></strong></div>
-                <div class="kpi-item">Signed Off: <strong><?= $signedCount ?> / <?= count($teamRows) ?></strong></div>
-            </div>
-        </div>
-    </div>
-
     <?php if (!$hasTeamTable): ?>
-        <div class="alert alert-warning py-2 mb-2">
-            The <code>engagement_team</code> table is not created yet. Run this SQL in MySQL to enable multi-member assignment and sign-offs:
-            <pre class="mb-0 mt-1 small">CREATE TABLE engagement_team (
-  team_id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  engagement_id INT UNSIGNED NOT NULL,
-  user_id INT UNSIGNED NOT NULL,
-  engagement_role VARCHAR(60) NOT NULL,
-  is_team_leader TINYINT(1) NOT NULL DEFAULT 0,
-  allocated_hours DECIMAL(6,1) NULL,
-  independence_confirmed TINYINT(1) NOT NULL DEFAULT 0,
-  competence_confirmed TINYINT(1) NOT NULL DEFAULT 0,
-  member_signed TINYINT(1) NOT NULL DEFAULT 0,
-  signed_date DATE NULL,
-  assigned_date DATE NULL,
-  notes VARCHAR(250) NULL,
-  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  INDEX idx_eng_team (engagement_id)
-);</pre>
-        </div>
+        <div class="alert alert-warning">The <code>engagement_team</code> table is not available in the database.</div>
     <?php else: ?>
-        <div class="card no-print">
-            <div class="card-header">1. Assign Team Member &amp; Select / Change Team Leader (ISQM 1 / ISA 220)</div>
-            <div class="card-body">
-                <form method="POST">
+        <?php if ($canEditTeam): ?>
+        <div class="at-card no-print">
+            <div class="at-card-h">
+                <span><i class="bi bi-person-plus-fill text-primary me-2"></i>Assign Team Member</span>
+                <span class="badge bg-light text-dark border">ISQM 1 / ISA 220 Compliance</span>
+            </div>
+            <div class="at-card-b">
+                <form method="POST" action="assign_team.php?id=<?= $engagementId ?>">
                     <input type="hidden" name="csrf_token" value="<?= hab_e($csrfToken) ?>">
-                    <input type="hidden" name="engagement_id" value="<?= (int)$engagementId ?>">
-
-                    <div class="d-flex flex-wrap align-items-end gap-2 mb-2">
-                        <div style="flex: 1 1 210px; max-width: 280px;">
-                            <label class="field-label">Team Member <span class="required-mark">*</span></label>
+                    <input type="hidden" name="engagement_id" value="<?= $engagementId ?>">
+                    <div class="row g-3">
+                        <div class="col-md-4">
+                            <label class="form-label fw-semibold small">Staff Member <span class="text-danger">*</span></label>
                             <select name="user_id" class="form-select form-select-sm" required>
-                                <option value="">Select Staff</option>
+                                <option value="">Select staff member...</option>
                                 <?php foreach ($activeUsers as $u): ?>
-                                    <option value="<?= (int)$u['user_id'] ?>" <?= (string)$form['user_id'] === (string)$u['user_id'] ? 'selected' : '' ?>>
-                                        <?= hab_e($u['display_name']) ?>
+                                    <option value="<?= (int)$u['user_id'] ?>" <?= (string)$u['user_id'] === $form['user_id'] ? 'selected' : '' ?>>
+                                        <?= hab_e($u['display_name']) ?><?= $u['email'] !== '' ? ' (' . hab_e($u['email']) . ')' : '' ?>
                                     </option>
                                 <?php endforeach; ?>
                             </select>
                         </div>
-
-                        <div style="width: 185px;">
-                            <label class="field-label">Role <span class="required-mark">*</span></label>
+                        <div class="col-md-3">
+                            <label class="form-label fw-semibold small">Engagement Role <span class="text-danger">*</span></label>
                             <select name="engagement_role" class="form-select form-select-sm" required>
-                                <?php foreach ($teamRoles as $role): ?>
-                                    <option value="<?= hab_e($role) ?>" <?= $form['engagement_role'] === $role ? 'selected' : '' ?>><?= hab_e($role) ?></option>
+                                <?php foreach ($teamRoles as $rName): ?>
+                                    <option value="<?= hab_e($rName) ?>" <?= $form['engagement_role'] === $rName ? 'selected' : '' ?>>
+                                        <?= hab_e($rName) ?>
+                                    </option>
                                 <?php endforeach; ?>
                             </select>
                         </div>
-
-                        <div>
-                            <label class="field-label">Planned Hrs</label>
-                            <input type="number" name="allocated_hours" step="0.5" min="0" max="9999.9"
-                                   class="form-control form-control-sm eng-num" value="<?= hab_e($form['allocated_hours']) ?>">
+                        <div class="col-md-2">
+                            <label class="form-label fw-semibold small">Allocated Hours</label>
+                            <input type="number" step="0.5" min="0" max="9999.9" name="allocated_hours" class="form-control form-control-sm" value="<?= hab_e($form['allocated_hours']) ?>" placeholder="e.g. 40.0">
                         </div>
-
-                        <div>
-                            <label class="field-label">Assigned Date</label>
-                            <input type="date" name="assigned_date"
-                                   class="form-control form-control-sm eng-date" value="<?= hab_e($form['assigned_date']) ?>">
+                        <div class="col-md-3">
+                            <label class="form-label fw-semibold small">Assigned Date</label>
+                            <input type="date" name="assigned_date" class="form-control form-control-sm" value="<?= hab_e($form['assigned_date']) ?>">
                         </div>
-                    </div>
-
-                    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
-                        <div class="d-flex flex-wrap align-items-center gap-3">
-                            <label class="form-check-label small mb-0">
-                                <input type="checkbox" name="is_team_leader" value="1" class="form-check-input me-1"
-                                       <?= !empty($form['is_team_leader']) ? 'checked' : '' ?>><strong>Team Leader</strong>
-                            </label>
-                            <label class="form-check-label small mb-0">
-                                <input type="checkbox" name="independence_confirmed" value="1" class="form-check-input me-1"
-                                       <?= !empty($form['independence_confirmed']) ? 'checked' : '' ?>>Independence Confirmed
-                            </label>
-                            <label class="form-check-label small mb-0">
-                                <input type="checkbox" name="competence_confirmed" value="1" class="form-check-input me-1"
-                                       <?= !empty($form['competence_confirmed']) ? 'checked' : '' ?>>Competence Verified
-                            </label>
-                            <label class="form-check-label small mb-0">
-                                <input type="checkbox" name="member_signed" value="1" class="form-check-input me-1"
-                                       <?= !empty($form['member_signed']) ? 'checked' : '' ?>>Member Signed
-                            </label>
-                            <input type="text" name="notes" maxlength="250" class="form-control form-control-sm"
-                                   style="width: 205px;" value="<?= hab_e($form['notes']) ?>" placeholder="Scope / focus note (optional)">
+                        <div class="col-md-6">
+                            <label class="form-label fw-semibold small">Notes / Specific Responsibilities</label>
+                            <input type="text" maxlength="250" name="notes" class="form-control form-control-sm" value="<?= hab_e($form['notes']) ?>" placeholder="Optional audit area or review focus">
                         </div>
-
-                        <button type="submit" name="add_member" value="1" class="btn btn-save btn-sm fw-semibold">
-                            <i class="bi bi-person-plus"></i> Assign
-                        </button>
-                    </div>
-                </form>
-            </div>
-        </div>
-
-        <div class="card no-print">
-            <div class="card-header">2. Selectable Professional Texts &amp; Additional Assignment Instructions</div>
-            <div class="card-body">
-                <form method="POST">
-                    <input type="hidden" name="csrf_token" value="<?= hab_e($csrfToken) ?>">
-                    <input type="hidden" name="engagement_id" value="<?= (int)$engagementId ?>">
-
-                    <div class="row g-1.5 mb-2">
-                        <?php foreach ($professionalTexts as $tKey => $tText): ?>
-                            <div class="col-md-6">
-                                <div class="clause-item mb-0">
-                                    <label class="form-check-label mb-0 d-flex align-items-start gap-1.5">
-                                        <input type="checkbox" name="selected_texts[]" value="<?= hab_e($tKey) ?>"
-                                               class="form-check-input mt-0.5"
-                                               <?= in_array($tKey, $sheetState['selected_keys'] ?? [], true) ? 'checked' : '' ?>>
-                                        <span><?= hab_e($tText) ?></span>
-                                    </label>
-                                </div>
+                        <div class="col-md-6 d-flex align-items-end flex-wrap gap-3">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" name="is_team_leader" value="1" id="addLeader" <?= !empty($form['is_team_leader']) ? 'checked' : '' ?>>
+                                <label class="form-check-label small fw-semibold" for="addLeader">Team Leader</label>
                             </div>
-                        <?php endforeach; ?>
-                    </div>
-
-                    <div class="d-flex flex-wrap align-items-end justify-content-between gap-2">
-                        <div style="flex: 1 1 360px;">
-                            <label class="field-label">Additional Custom Assignment Text (Optional)</label>
-                            <input type="text" name="custom_assignment_text" maxlength="1000"
-                                   class="form-control form-control-sm"
-                                   value="<?= hab_e($customSheetText) ?>"
-                                   placeholder="e.g. Focus on inventory count observation, donor grant schedules, or tax filing deadlines...">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" name="independence_confirmed" value="1" id="addIndep" <?= !empty($form['independence_confirmed']) ? 'checked' : '' ?>>
+                                <label class="form-check-label small" for="addIndep">Independence</label>
+                            </div>
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" name="competence_confirmed" value="1" id="addComp" <?= !empty($form['competence_confirmed']) ? 'checked' : '' ?>>
+                                <label class="form-check-label small" for="addComp">Competence</label>
+                            </div>
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" name="member_signed" value="1" id="addSigned" <?= !empty($form['member_signed']) ? 'checked' : '' ?>>
+                                <label class="form-check-label small" for="addSigned">Signed Off</label>
+                            </div>
                         </div>
-                        <button type="submit" name="save_sheet_texts" value="1" class="btn btn-outline-secondary btn-sm fw-semibold">
-                            <i class="bi bi-check2"></i> Apply to Sheet
-                        </button>
+                        <div class="col-12 text-end">
+                            <button type="submit" name="add_member" value="1" class="btn btn-primary btn-sm px-4">
+                                <i class="bi bi-check2-circle me-1"></i>Assign to Team
+                            </button>
+                        </div>
                     </div>
                 </form>
             </div>
         </div>
-
-        <?php if ($activeSheetClauses || $customSheetText !== ''): ?>
-            <div class="card">
-                <div class="card-header">Assignment Terms &amp; Instructions (Leader: <?= hab_e($teamLeaderName) ?>)</div>
-                <div class="card-body py-2">
-                    <?php foreach ($activeSheetClauses as $clause): ?>
-                        <div class="clause-item"><?= hab_e($clause) ?></div>
-                    <?php endforeach; ?>
-                    <?php if ($customSheetText !== ''): ?>
-                        <div class="clause-item mb-0"><strong>Additional Instructions:</strong> <?= hab_e($customSheetText) ?></div>
-                    <?php endif; ?>
-                </div>
-            </div>
         <?php endif; ?>
 
-        <div class="card">
-            <div class="card-header">
-                3. Team Members Assigned Under Team Leader (<?= hab_e($teamLeaderName) ?>) &amp; Sign-Offs
+        <div class="at-card">
+            <div class="at-card-h">
+                <span><i class="bi bi-people-fill text-primary me-2"></i>Assigned Engagement Team</span>
+                <span class="badge bg-secondary"><?= count($teamRows) ?> Assigned</span>
             </div>
-            <div class="card-body p-0">
-                <div class="table-responsive">
-                    <table class="table table-sm table-hover mb-0">
-                        <thead>
+            <div class="table-responsive">
+                <table class="table table-hover table-bordered align-middle mb-0">
+                    <thead class="table-light">
+                        <tr>
+                            <th>#</th>
+                            <th>Team Member</th>
+                            <th>Role</th>
+                            <th>Hours</th>
+                            <th>Independence</th>
+                            <th>Competence</th>
+                            <th>Sign-Off</th>
+                            <th>Assigned Date</th>
+                            <th>Notes</th>
+                            <?php if ($canEditTeam): ?><th class="no-print text-end">Actions</th><?php endif; ?>
+                        </tr>
+                    </thead>
+                    <tbody>
+                    <?php if (!$teamRows): ?>
+                        <tr>
+                            <td colspan="<?= $canEditTeam ? 10 : 9 ?>" class="text-center text-muted py-4">
+                                No team members assigned to this engagement yet.
+                            </td>
+                        </tr>
+                    <?php else: ?>
+                        <?php foreach ($teamRows as $idx => $m): ?>
                             <tr>
-                                <th>Member</th>
-                                <th>Role</th>
-                                <th>Leader</th>
-                                <th>Hrs</th>
-                                <th>Indep.</th>
-                                <th>Member Sign-Off</th>
-                                <th class="print-only">Signature &amp; Date</th>
-                                <th class="no-print text-end">Actions</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <?php if (!$teamRows): ?>
-                                <tr>
-                                    <td colspan="7" class="text-center text-muted py-3">No team members assigned yet.</td>
-                                </tr>
-                            <?php else: ?>
-                                <?php foreach ($teamRows as $row): ?>
-                                    <?php
-                                    $isLdr = !empty($row['is_team_leader']);
-                                    $isIndep = !empty($row['independence_confirmed']);
-                                    $isComp = !empty($row['competence_confirmed']);
-                                    $isSigned = !empty($row['member_signed']);
-                                    $rowHrs = hab_parse_hours($row['allocated_hours'] ?? null);
-                                    ?>
-                                    <tr>
-                                        <td class="fw-semibold">
-                                            <?= hab_e($row['member_name']) ?>
-                                            <?php if ($row['notes'] !== ''): ?>
-                                                <div class="text-muted fw-normal small"><?= hab_e($row['notes']) ?></div>
-                                            <?php endif; ?>
-                                        </td>
-                                        <td><?= hab_e($row['engagement_role']) ?></td>
-                                        <td>
-                                            <?php if ($isLdr): ?>
-                                                <span class="badge bg-primary">Team Leader</span>
-                                            <?php else: ?>
-                                                <span class="text-muted small">Team Member</span>
-                                            <?php endif; ?>
-                                        </td>
-                                        <td><?= hab_e(hab_fmt_hours($rowHrs)) ?></td>
-                                        <td>
-                                            <span class="badge <?= $isIndep ? 'bg-success' : 'bg-secondary' ?>">
-                                                <?= $isIndep ? 'Confirmed' : 'Pending' ?>
-                                            </span>
-                                        </td>
-                                        <td>
-                                            <?php if ($isSigned): ?>
-                                                <span class="badge bg-success">Signed</span>
-                                                <?php if ($row['signed_date'] !== ''): ?>
-                                                    <div class="text-muted small"><?= hab_e($row['signed_date']) ?></div>
-                                                <?php endif; ?>
-                                            <?php else: ?>
-                                                <span class="badge bg-light text-dark border">Pending</span>
-                                            <?php endif; ?>
-                                        </td>
-                                        <td class="print-only">
-                                            <?= $isSigned ? 'Signed electronically' : '_____________________' ?>
-                                        </td>
-                                        <td class="no-print text-end text-nowrap">
-                                            <?php if (!$isLdr && ($colLeader || $engLeaderCol)): ?>
-                                                <form method="POST" class="d-inline">
-                                                    <input type="hidden" name="csrf_token" value="<?= hab_e($csrfToken) ?>">
-                                                    <input type="hidden" name="engagement_id" value="<?= (int)$engagementId ?>">
-                                                    <input type="hidden" name="member_id" value="<?= (int)$row['team_id'] ?>">
-                                                    <input type="hidden" name="target_user_id" value="<?= (int)$row['user_id'] ?>">
-                                                    <button type="submit" name="set_leader" value="1" class="btn btn-outline-primary btn-sm" title="Set as Team Leader">
-                                                        Make Leader
-                                                    </button>
-                                                </form>
-                                            <?php endif; ?>
-
-                                            <button type="button" class="btn btn-outline-secondary btn-sm"
-                                                    data-bs-toggle="collapse" data-bs-target="#editRow<?= (int)$row['team_id'] ?>">
-                                                Edit All
+                                <td><?= $idx + 1 ?></td>
+                                <td>
+                                    <strong><?= hab_e($m['member_name']) ?></strong>
+                                    <?php if (!empty($m['is_team_leader'])): ?>
+                                        <span class="badge bg-primary ms-1">Team Leader</span>
+                                    <?php endif; ?>
+                                </td>
+                                <td><?= hab_e($m['engagement_role']) ?></td>
+                                <td><?= hab_e(hab_fmt_hours($m['allocated_hours'])) ?></td>
+                                <td>
+                                    <span class="badge bg-<?= !empty($m['independence_confirmed']) ? 'success' : 'secondary' ?>">
+                                        <?= !empty($m['independence_confirmed']) ? 'Confirmed' : 'Pending' ?>
+                                    </span>
+                                </td>
+                                <td>
+                                    <span class="badge bg-<?= !empty($m['competence_confirmed']) ? 'success' : 'secondary' ?>">
+                                        <?= !empty($m['competence_confirmed']) ? 'Confirmed' : 'Pending' ?>
+                                    </span>
+                                </td>
+                                <td>
+                                    <?php if (!empty($m['member_signed'])): ?>
+                                        <span class="badge bg-success">Signed</span>
+                                        <?php if ($m['signed_date'] !== ''): ?>
+                                            <div class="small text-muted"><?= hab_e($m['signed_date']) ?></div>
+                                        <?php endif; ?>
+                                    <?php else: ?>
+                                        <span class="badge bg-warning text-dark">Pending</span>
+                                    <?php endif; ?>
+                                </td>
+                                <td><?= hab_e($m['assigned_date'] !== '' ? $m['assigned_date'] : '—') ?></td>
+                                <td class="small"><?= hab_e($m['notes'] !== '' ? $m['notes'] : '—') ?></td>
+                                <?php if ($canEditTeam): ?>
+                                <td class="no-print text-end text-nowrap">
+                                    <button type="button" class="btn btn-outline-primary btn-sm" data-bs-toggle="modal" data-bs-target="#editMemberModal<?= (int)$m['team_id'] ?>">
+                                        <i class="bi bi-pencil"></i> Edit
+                                    </button>
+                                    <?php if (empty($m['is_team_leader']) && $colLeader): ?>
+                                        <form method="POST" action="assign_team.php?id=<?= $engagementId ?>" class="d-inline">
+                                            <input type="hidden" name="csrf_token" value="<?= hab_e($csrfToken) ?>">
+                                            <input type="hidden" name="engagement_id" value="<?= $engagementId ?>">
+                                            <input type="hidden" name="member_id" value="<?= (int)$m['team_id'] ?>">
+                                            <input type="hidden" name="target_user_id" value="<?= (int)$m['user_id'] ?>">
+                                            <button type="submit" name="set_leader" value="1" class="btn btn-outline-secondary btn-sm" title="Make Team Leader">
+                                                <i class="bi bi-star"></i>
                                             </button>
+                                        </form>
+                                    <?php endif; ?>
+                                    <form method="POST" action="assign_team.php?id=<?= $engagementId ?>" class="d-inline" onsubmit="return confirm('Remove this team member from the engagement?');">
+                                        <input type="hidden" name="csrf_token" value="<?= hab_e($csrfToken) ?>">
+                                        <input type="hidden" name="engagement_id" value="<?= $engagementId ?>">
+                                        <input type="hidden" name="member_id" value="<?= (int)$m['team_id'] ?>">
+                                        <button type="submit" name="remove_member" value="1" class="btn btn-outline-danger btn-sm" title="Remove">
+                                            <i class="bi bi-trash"></i>
+                                        </button>
+                                    </form>
+                                </td>
+                                <?php endif; ?>
+                            </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
 
-                                            <form method="POST" class="d-inline" onsubmit="return confirm('Remove this team member from the engagement?');">
-                                                <input type="hidden" name="csrf_token" value="<?= hab_e($csrfToken) ?>">
-                                                <input type="hidden" name="engagement_id" value="<?= (int)$engagementId ?>">
-                                                <input type="hidden" name="member_id" value="<?= (int)$row['team_id'] ?>">
-                                                <button type="submit" name="remove_member" value="1" class="btn btn-outline-danger btn-sm">
-                                                    <i class="bi bi-trash"></i>
-                                                </button>
-                                            </form>
-                                        </td>
-                                    </tr>
-                                    <tr class="collapse no-print" id="editRow<?= (int)$row['team_id'] ?>">
-                                        <td colspan="7" class="bg-light">
-                                            <form method="POST" class="py-1">
-                                                <input type="hidden" name="csrf_token" value="<?= hab_e($csrfToken) ?>">
-                                                <input type="hidden" name="engagement_id" value="<?= (int)$engagementId ?>">
-                                                <input type="hidden" name="member_id" value="<?= (int)$row['team_id'] ?>">
-
-                                                <div class="d-flex flex-wrap align-items-end gap-2 mb-2">
-                                                    <div>
-                                                        <label class="field-label">Member</label>
-                                                        <select name="edit_user_id" class="form-select form-select-sm" style="width: 210px;">
-                                                            <?php foreach ($activeUsers as $uOpt): ?>
-                                                                <option value="<?= (int)$uOpt['user_id'] ?>" <?= (int)$row['user_id'] === (int)$uOpt['user_id'] ? 'selected' : '' ?>>
-                                                                    <?= hab_e($uOpt['display_name']) ?>
-                                                                </option>
-                                                            <?php endforeach; ?>
-                                                        </select>
-                                                    </div>
-
-                                                    <div>
-                                                        <label class="field-label">Role</label>
-                                                        <select name="edit_role" class="form-select form-select-sm" style="width: 175px;">
-                                                            <?php foreach ($teamRoles as $roleOpt): ?>
-                                                                <option value="<?= hab_e($roleOpt) ?>" <?= $row['engagement_role'] === $roleOpt ? 'selected' : '' ?>>
-                                                                    <?= hab_e($roleOpt) ?>
-                                                                </option>
-                                                            <?php endforeach; ?>
-                                                        </select>
-                                                    </div>
-
-                                                    <div>
-                                                        <label class="field-label">Hours</label>
-                                                        <input type="number" name="edit_hours" step="0.5" min="0" max="9999.9"
-                                                               class="form-control form-control-sm eng-num"
-                                                               value="<?= hab_e($rowHrs !== null ? (string)$rowHrs : '') ?>">
-                                                    </div>
-
-                                                    <div>
-                                                        <label class="field-label">Assigned Date</label>
-                                                        <input type="date" name="edit_date"
-                                                               class="form-control form-control-sm eng-date"
-                                                               value="<?= hab_e($row['assigned_date']) ?>">
-                                                    </div>
-
-                                                    <div style="flex: 1 1 180px;">
-                                                        <label class="field-label">Scope / Notes</label>
-                                                        <input type="text" name="edit_notes" maxlength="250"
-                                                               class="form-control form-control-sm"
-                                                               value="<?= hab_e($row['notes']) ?>">
-                                                    </div>
-                                                </div>
-
-                                                <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
-                                                    <div class="d-flex flex-wrap align-items-center gap-3">
-                                                        <label class="form-check-label small mb-0">
-                                                            <input type="checkbox" name="edit_leader" value="1" class="form-check-input me-1"
-                                                                   <?= $isLdr ? 'checked' : '' ?>><strong>Team Leader</strong>
-                                                        </label>
-                                                        <label class="form-check-label small mb-0">
-                                                            <input type="checkbox" name="edit_indep" value="1" class="form-check-input me-1"
-                                                                   <?= $isIndep ? 'checked' : '' ?>>Indep. Confirmed
-                                                        </label>
-                                                        <label class="form-check-label small mb-0">
-                                                            <input type="checkbox" name="edit_comp" value="1" class="form-check-input me-1"
-                                                                   <?= $isComp ? 'checked' : '' ?>>Competence Verified
-                                                        </label>
-                                                        <label class="form-check-label small mb-0">
-                                                            <input type="checkbox" name="edit_signed" value="1" class="form-check-input me-1"
-                                                                   <?= $isSigned ? 'checked' : '' ?>>Member Signed Off
-                                                        </label>
-                                                    </div>
-
-                                                    <button type="submit" name="update_member" value="1" class="btn btn-save btn-sm">
-                                                        Save All Changes
-                                                    </button>
-                                                </div>
-                                            </form>
-                                        </td>
-                                    </tr>
-                                <?php endforeach; ?>
-                            <?php endif; ?>
-                        </tbody>
-                    </table>
+        <?php if ($canEditTeam): ?>
+            <?php foreach ($teamRows as $m): ?>
+            <div class="modal fade no-print" id="editMemberModal<?= (int)$m['team_id'] ?>" tabindex="-1">
+                <div class="modal-dialog modal-dialog-centered">
+                    <div class="modal-content">
+                        <form method="POST" action="assign_team.php?id=<?= $engagementId ?>">
+                            <input type="hidden" name="csrf_token" value="<?= hab_e($csrfToken) ?>">
+                            <input type="hidden" name="engagement_id" value="<?= $engagementId ?>">
+                            <input type="hidden" name="member_id" value="<?= (int)$m['team_id'] ?>">
+                            <div class="modal-header">
+                                <h5 class="modal-title fw-bold">Edit Team Assignment — <?= hab_e($m['member_name']) ?></h5>
+                                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                            </div>
+                            <div class="modal-body">
+                                <div class="mb-2">
+                                    <label class="form-label small fw-semibold">Staff Member</label>
+                                    <select name="edit_user_id" class="form-select form-select-sm" required>
+                                        <?php foreach ($activeUsers as $u): ?>
+                                            <option value="<?= (int)$u['user_id'] ?>" <?= (int)$u['user_id'] === (int)$m['user_id'] ? 'selected' : '' ?>>
+                                                <?= hab_e($u['display_name']) ?>
+                                            </option>
+                                        <?php endforeach; ?>
+                                    </select>
+                                </div>
+                                <div class="mb-2">
+                                    <label class="form-label small fw-semibold">Role</label>
+                                    <select name="edit_role" class="form-select form-select-sm" required>
+                                        <?php foreach ($teamRoles as $rName): ?>
+                                            <option value="<?= hab_e($rName) ?>" <?= $m['engagement_role'] === $rName ? 'selected' : '' ?>>
+                                                <?= hab_e($rName) ?>
+                                            </option>
+                                        <?php endforeach; ?>
+                                    </select>
+                                </div>
+                                <div class="row g-2 mb-2">
+                                    <div class="col-6">
+                                        <label class="form-label small fw-semibold">Allocated Hours</label>
+                                        <input type="number" step="0.5" min="0" max="9999.9" name="edit_hours" class="form-control form-control-sm" value="<?= $m['allocated_hours'] !== null ? hab_e((string)$m['allocated_hours']) : '' ?>">
+                                    </div>
+                                    <div class="col-6">
+                                        <label class="form-label small fw-semibold">Assigned Date</label>
+                                        <input type="date" name="edit_date" class="form-control form-control-sm" value="<?= hab_e($m['assigned_date']) ?>">
+                                    </div>
+                                </div>
+                                <div class="mb-2">
+                                    <label class="form-label small fw-semibold">Notes</label>
+                                    <input type="text" maxlength="250" name="edit_notes" class="form-control form-control-sm" value="<?= hab_e($m['notes']) ?>">
+                                </div>
+                                <div class="d-flex flex-wrap gap-3 mt-2">
+                                    <div class="form-check">
+                                        <input class="form-check-input" type="checkbox" name="edit_leader" value="1" id="edLdr<?= (int)$m['team_id'] ?>" <?= !empty($m['is_team_leader']) ? 'checked' : '' ?>>
+                                        <label class="form-check-label small fw-semibold" for="edLdr<?= (int)$m['team_id'] ?>">Team Leader</label>
+                                    </div>
+                                    <div class="form-check">
+                                        <input class="form-check-input" type="checkbox" name="edit_indep" value="1" id="edInd<?= (int)$m['team_id'] ?>" <?= !empty($m['independence_confirmed']) ? 'checked' : '' ?>>
+                                        <label class="form-check-label small" for="edInd<?= (int)$m['team_id'] ?>">Independence</label>
+                                    </div>
+                                    <div class="form-check">
+                                        <input class="form-check-input" type="checkbox" name="edit_comp" value="1" id="edCmp<?= (int)$m['team_id'] ?>" <?= !empty($m['competence_confirmed']) ? 'checked' : '' ?>>
+                                        <label class="form-check-label small" for="edCmp<?= (int)$m['team_id'] ?>">Competence</label>
+                                    </div>
+                                    <div class="form-check">
+                                        <input class="form-check-input" type="checkbox" name="edit_signed" value="1" id="edSig<?= (int)$m['team_id'] ?>" <?= !empty($m['member_signed']) ? 'checked' : '' ?>>
+                                        <label class="form-check-label small" for="edSig<?= (int)$m['team_id'] ?>">Signed Off</label>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="modal-footer">
+                                <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Cancel</button>
+                                <button type="submit" name="update_member" value="1" class="btn btn-primary btn-sm">Save Changes</button>
+                            </div>
+                        </form>
+                    </div>
                 </div>
+            </div>
+            <?php endforeach; ?>
+        <?php endif; ?>
+
+        <div class="at-card no-print">
+            <div class="at-card-h">
+                <span><i class="bi bi-file-text text-primary me-2"></i>Assignment Sheet Clauses &amp; Quality Instructions</span>
+                <span class="small text-muted">Included in Printable / Downloadable Sheet</span>
+            </div>
+            <div class="at-card-b">
+                <form method="POST" action="assign_team.php?id=<?= $engagementId ?>">
+                    <input type="hidden" name="csrf_token" value="<?= hab_e($csrfToken) ?>">
+                    <input type="hidden" name="engagement_id" value="<?= $engagementId ?>">
+                    <?php foreach ($professionalTexts as $tKey => $tBody): ?>
+                        <div class="form-check mb-2">
+                            <input class="form-check-input" type="checkbox" name="selected_texts[]" value="<?= hab_e($tKey) ?>" id="txt_<?= hab_e($tKey) ?>" <?= in_array($tKey, $sheetState['selected_keys'] ?? [], true) ? 'checked' : '' ?>>
+                            <label class="form-check-label small" for="txt_<?= hab_e($tKey) ?>"><?= hab_e($tBody) ?></label>
+                        </div>
+                    <?php endforeach; ?>
+                    <div class="mt-3">
+                        <label class="form-label small fw-semibold">Additional Custom Notes for Assignment Sheet</label>
+                        <textarea name="custom_assignment_text" rows="2" maxlength="1000" class="form-control form-control-sm" placeholder="Optional engagement-specific instructions..."><?= hab_e($customSheetText) ?></textarea>
+                    </div>
+                    <?php if ($canEditTeam): ?>
+                        <div class="text-end mt-3">
+                            <button type="submit" name="save_sheet_texts" value="1" class="btn btn-outline-primary btn-sm">
+                                Save Sheet Texts
+                            </button>
+                        </div>
+                    <?php endif; ?>
+                </form>
             </div>
         </div>
     <?php endif; ?>

@@ -2,17 +2,37 @@
 /**
  * HAB IT Solutions — Compact ERP Sidebar (includes/sidebar-1.php)
  */
-
-$baseUrl = '/audit_erp';
 if (session_status() === PHP_SESSION_NONE) { session_start(); }
 require_once __DIR__ . '/access_control.php';
 
 $escape = static fn($v): string => htmlspecialchars((string)($v ?? ''), ENT_QUOTES, 'UTF-8');
-$normalizePath = static fn($p): string => '/' . trim(parse_url((string)$p, PHP_URL_PATH) ?: '/', '/');
+
+$scriptName = (string)($_SERVER['SCRIPT_NAME'] ?? '');
+$scriptDir = str_replace('\\', '/', dirname($scriptName));
+$modPos = strpos($scriptDir, '/modules/');
+$basePath = '';
+if ($modPos !== false) {
+    $basePath = rtrim(substr($scriptDir, 0, $modPos), '/');
+} elseif ($scriptDir !== '' && $scriptDir !== '/' && $scriptDir !== '.') {
+    $basePath = rtrim($scriptDir, '/');
+}
+
+$normalizePath = static function ($p) use ($basePath): string {
+    $path = '/' . trim(parse_url((string)$p, PHP_URL_PATH) ?: '/', '/');
+    if ($basePath !== '' && strpos($path, $basePath . '/') === 0) {
+        $path = substr($path, strlen($basePath));
+        $path = $path === '' ? '/' : $path;
+    } elseif ($basePath !== '' && $path === $basePath) {
+        $path = '/';
+    }
+    return $path;
+};
+
+$withBase = static fn(string $p): string => ($p !== '' && $p[0] === '/') ? ($basePath . $p) : $p;
+
 $currentPath = $normalizePath($_SERVER['REQUEST_URI'] ?? '/');
 $currentQuery = [];
 parse_str((string)(parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_QUERY) ?? ''), $currentQuery);
-$currentTab = strtolower(trim((string)($currentQuery['tab'] ?? '')));
 
 $matchesModuleRoute = static function (string $current, array $candidates) use ($normalizePath): bool {
     foreach ($candidates as $cand) {
@@ -29,7 +49,8 @@ $canView = static fn($mod, string $perm = 'view'): bool => function_exists('kg_h
 
 $firmName = defined('FIRM_NAME') && trim((string)FIRM_NAME) !== '' ? trim((string)FIRM_NAME) : (!empty($_SESSION['firm_name']) ? trim((string)$_SESSION['firm_name']) : 'HAB IT Solutions');
 $firmTagline = defined('FIRM_TAGLINE') && trim((string)FIRM_TAGLINE) !== '' ? trim((string)FIRM_TAGLINE) : (!empty($_SESSION['firm_tagline']) ? trim((string)$_SESSION['firm_tagline']) : 'Audit, ERP & Assurance Suite');
-$firmLogo = defined('FIRM_LOGO_URL') && trim((string)FIRM_LOGO_URL) !== '' ? trim((string)FIRM_LOGO_URL) : (!empty($_SESSION['firm_logo_url']) ? trim((string)$_SESSION['firm_logo_url']) : '/assets/images/hab-logo.png');
+$rawLogo = defined('FIRM_LOGO_URL') && trim((string)FIRM_LOGO_URL) !== '' ? trim((string)FIRM_LOGO_URL) : (!empty($_SESSION['firm_logo_url']) ? trim((string)$_SESSION['firm_logo_url']) : '/assets/images/hab-logo.png');
+$firmLogo = $withBase($rawLogo);
 
 $sidebarName = '';
 foreach (['full_name', 'name', 'username'] as $k) {
@@ -50,26 +71,101 @@ $activePlanId = isset($planId) && (int)$planId > 0
         : (int)($_SESSION['fs_plan_id'] ?? 0));
 $planQuery = $activePlanId > 0 ? '&plan_id=' . $activePlanId : '';
 
+$candidateEngagementId = 0;
+foreach ([
+    $engagementId ?? null,
+    $id ?? null,
+    $currentQuery['id'] ?? null,
+    $currentQuery['engagement_id'] ?? null,
+    $_POST['engagement_id'] ?? null,
+] as $rawEngId) {
+    if (is_numeric($rawEngId) && (int)$rawEngId > 0) {
+        $candidateEngagementId = (int)$rawEngId;
+        break;
+    }
+}
+if ($candidateEngagementId > 0) {
+    $_SESSION['active_engagement_id'] = $candidateEngagementId;
+}
+$activeEngagementId = $candidateEngagementId > 0
+    ? $candidateEngagementId
+    : (int)($_SESSION['active_engagement_id'] ?? 0);
+
+$buildEngagementUrl = static function (string $baseUrl) use ($activeEngagementId, $withBase): string {
+    $url = $baseUrl;
+    if ($activeEngagementId > 0) {
+        $sep = strpos($url, '?') !== false ? '&' : '?';
+        $url .= $sep . 'id=' . $activeEngagementId;
+    }
+    return $withBase($url);
+};
+
 $accountsDashPath = '/modules/Financial_Statements/accounts_dashboard.php';
 $fsStatementsPath = '/modules/Financial_Statements/financial_statements.php';
 $notesAccountsPath = '/modules/Financial_Statements/notes_to_the_accounts.php';
 $workingsPath = '/modules/Financial_Statements/accounts_workings.php';
 
-$accountsDashUrl  = $accountsDashPath . ($activePlanId > 0 ? '?plan_id=' . $activePlanId : '');
-$fsStatementsUrl  = $fsStatementsPath . '?tab=fs' . $planQuery;
-$notesAccountsUrl = $notesAccountsPath . ($activePlanId > 0 ? '?plan_id=' . $activePlanId : '');
-$workingsUrl      = $workingsPath . '?tab=fs' . $planQuery;
+$accountsDashUrl  = $withBase($accountsDashPath . ($activePlanId > 0 ? '?plan_id=' . $activePlanId : ''));
+$fsStatementsUrl  = $withBase($fsStatementsPath . '?tab=fs' . $planQuery);
+$notesAccountsUrl = $withBase($notesAccountsPath . ($activePlanId > 0 ? '?plan_id=' . $activePlanId : ''));
+$workingsUrl      = $withBase($workingsPath . '?tab=fs' . $planQuery);
 
 $menuItems = [
-    ['section' => 'Overview', 'title' => 'Dashboard', 'icon' => 'bi-speedometer2', 'module' => 'dashboard', 'url' => '/modules/dashboard/index.php'],
-    ['section' => 'Practice Management', 'title' => 'Clients', 'icon' => 'bi-people', 'module' => 'clients', 'view' => '/modules/clients/clients_list.php', 'create' => '/modules/clients/add_client.php', 'pages' => ['/modules/clients/clients.php', '/modules/clients/client_dashboard.php', '/modules/clients/view_client.php']],
-    ['section' => 'Practice Management', 'title' => 'Engagements', 'icon' => 'bi-briefcase', 'module' => 'engagements', 'view' => '/modules/engagements/engagements.php', 'create' => '/modules/engagements/new_engagement.php', 'pages' => ['/modules/engagements/view_engagement.php', '/modules/engagements/edit_engagement.php', '/modules/engagements/engagement_letter.php', '/modules/engagements/assign_team.php', '/modules/engagements/engagement_documents.php', '/modules/engagements/engagement_completion.php']],
-    ['section' => 'Audit Execution', 'title' => 'Audit Planning', 'icon' => 'bi-calendar-check', 'module' => 'planning', 'view' => '/modules/planning/audit_planning_dashboard.php', 'create' => '/modules/planning/create_plan.php', 'pages' => ['/modules/planning/view_plan.php', '/modules/planning/planning_checklist.php']],
-    ['section' => 'Audit Execution', 'title' => 'Risk Assessment', 'icon' => 'bi-shield-check', 'module' => 'risk_assessment', 'view' => '/modules/risks/risk_dashboard.php', 'create' => '/modules/risks/risk_assessment.php', 'pages' => ['/modules/risks/risk_register.php', '/modules/risks/view_risk.php', '/modules/risks/edit_risk.php']],
-    ['section' => 'Audit Execution', 'title' => 'Audit Findings', 'icon' => 'bi-exclamation-triangle', 'module' => 'findings', 'view' => '/modules/findings/findings_dashboard.php', 'create' => '/modules/findings/add_findings.php'],
-    ['section' => 'Audit Execution', 'title' => 'Working Papers', 'icon' => 'bi-journal-text', 'module' => 'working_papers', 'view' => '/modules/working_papers/list.php', 'create' => '/modules/working_papers/create_workingpaper.php'],
+    ['section' => 'Overview', 'title' => 'Dashboard', 'icon' => 'bi-speedometer2', 'module' => 'dashboard', 'url' => $withBase('/modules/dashboard/index.php')],
+    [
+        'section' => 'Practice Management',
+        'title' => 'Clients',
+        'icon' => 'bi-people',
+        'module' => 'clients',
+        'view' => $withBase('/modules/clients/clients_list.php'),
+        'create' => $withBase('/modules/clients/add_client.php'),
+        'tasks' => [
+            ['title' => 'Client Dashboard', 'icon' => 'bi-speedometer', 'url' => $withBase('/modules/clients/client_dashboard.php')],
+        ],
+        'pages' => ['/modules/clients/clients.php', '/modules/clients/client_dashboard.php', '/modules/clients/view_client.php'],
+    ],
+    [
+        'section' => 'Practice Management',
+        'title' => 'Engagements',
+        'icon' => 'bi-briefcase',
+        'module' => 'engagements',
+        'view' => $withBase('/modules/engagements/engagements.php'),
+        'create' => $withBase('/modules/engagements/new_engagement.php'),
+        'tasks' => [
+            ['title' => 'Engagement Letter', 'icon' => 'bi-file-earmark-check', 'url' => $buildEngagementUrl('/modules/engagements/engagement_letter.php')],
+            ['title' => 'Assign Team', 'icon' => 'bi-person-lines-fill', 'url' => $buildEngagementUrl('/modules/engagements/assign_team.php')],
+            ['title' => 'Engagement Documents', 'icon' => 'bi-folder2-open', 'url' => $buildEngagementUrl('/modules/engagements/engagement_documents.php')],
+            ['title' => 'Engagement Completion', 'icon' => 'bi-check2-circle', 'url' => $buildEngagementUrl('/modules/engagements/engagement_completion.php')],
+        ],
+        'pages' => ['/modules/engagements/view_engagement.php', '/modules/engagements/edit_engagement.php', '/modules/engagements/engagement_letter.php', '/modules/engagements/assign_team.php', '/modules/engagements/engagement_documents.php', '/modules/engagements/engagement_completion.php'],
+    ],
+    [
+        'section' => 'Audit Execution',
+        'title' => 'Audit Planning',
+        'icon' => 'bi-calendar-check',
+        'module' => 'planning',
+        'view' => $withBase('/modules/planning/audit_planning_dashboard.php'),
+        'create' => $withBase('/modules/planning/create_plan.php'),
+        'tasks' => [
+            ['title' => 'Planning Checklist', 'icon' => 'bi-list-check', 'url' => $withBase('/modules/planning/planning_checklist.php')],
+        ],
+        'pages' => ['/modules/planning/view_plan.php', '/modules/planning/planning_checklist.php'],
+    ],
+    [
+        'section' => 'Audit Execution',
+        'title' => 'Risk Assessment',
+        'icon' => 'bi-shield-check',
+        'module' => 'risk_assessment',
+        'view' => $withBase('/modules/risks/risk_dashboard.php'),
+        'create' => $withBase('/modules/risks/risk_assessment.php'),
+        'tasks' => [
+            ['title' => 'Risk Register', 'icon' => 'bi-table', 'url' => $withBase('/modules/risks/risk_register.php')],
+        ],
+        'pages' => ['/modules/risks/risk_register.php', '/modules/risks/view_risk.php', '/modules/risks/edit_risk.php'],
+    ],
+    ['section' => 'Audit Execution', 'title' => 'Audit Findings', 'icon' => 'bi-exclamation-triangle', 'module' => 'findings', 'view' => $withBase('/modules/findings/findings_dashboard.php'), 'create' => $withBase('/modules/findings/add_findings.php')],
+    ['section' => 'Audit Execution', 'title' => 'Working Papers', 'icon' => 'bi-journal-text', 'module' => 'working_papers', 'view' => $withBase('/modules/working_papers/list.php'), 'create' => $withBase('/modules/working_papers/create_workingpaper.php')],
 
-    // Accounts Dashboard, Financial Statements, Notes to the Accounts & Workings
     [
         'section'      => 'Accounts & Financial Reporting',
         'title'        => 'Accounts Dashboard',
@@ -103,9 +199,20 @@ $menuItems = [
         'exact_active' => ($currentPath === $normalizePath($workingsPath)),
     ],
 
-    ['section' => 'Quality and Reporting', 'title' => 'Master Monitoring Suite', 'icon' => 'bi-clipboard2-data', 'module' => 'monitoring', 'view' => '/modules/audit_performance_monitoring/monitoring_dashboard.php', 'create' => '/modules/audit_performance_monitoring/create_monitoring.php', 'pages' => ['/modules/audit_performance_monitoring/engagement_monitoring.php', '/modules/audit_performance_monitoring/form_detail.php', '/modules/audit_performance_monitoring/view_monitoring.php', '/modules/audit_performance_monitoring/edit_monitoring.php']],
-    ['section' => 'Quality and Reporting', 'title' => 'Audit Reports', 'icon' => 'bi-file-earmark-text', 'module' => 'reports', 'url' => '/modules/reports/audit_report.php'],
-    ['section' => 'Workflow', 'title' => 'Workflow Dashboard', 'icon' => 'bi-diagram-3', 'module' => 'workflow', 'url' => '/modules/workflow/workflow_dashboard.php'],
+    [
+        'section' => 'Quality and Reporting',
+        'title' => 'Master Monitoring Suite',
+        'icon' => 'bi-clipboard2-data',
+        'module' => 'monitoring',
+        'view' => $withBase('/modules/audit_performance_monitoring/monitoring_dashboard.php'),
+        'create' => $withBase('/modules/audit_performance_monitoring/create_monitoring.php'),
+        'tasks' => [
+            ['title' => 'Engagement Monitoring', 'icon' => 'bi-bar-chart-steps', 'url' => $withBase('/modules/audit_performance_monitoring/engagement_monitoring.php')],
+        ],
+        'pages' => ['/modules/audit_performance_monitoring/engagement_monitoring.php', '/modules/audit_performance_monitoring/form_detail.php', '/modules/audit_performance_monitoring/view_monitoring.php', '/modules/audit_performance_monitoring/edit_monitoring.php'],
+    ],
+    ['section' => 'Quality and Reporting', 'title' => 'Audit Reports', 'icon' => 'bi-file-earmark-text', 'module' => 'reports', 'url' => $withBase('/modules/reports/audit_report.php')],
+    ['section' => 'Workflow', 'title' => 'Workflow Dashboard', 'icon' => 'bi-diagram-3', 'module' => 'workflow', 'url' => $withBase('/modules/workflow/workflow_dashboard.php')],
 ];
 
 $sections = [];
@@ -125,6 +232,12 @@ foreach ($menuItems as $item) {
     if (!empty($item['create']) && $canView($item['module'], 'create')) {
         $actions[] = ['title' => 'Create New', 'icon' => 'bi-plus-circle', 'url' => $item['create']];
     }
+    foreach ($item['tasks'] ?? [] as $task) {
+        $taskPerm = $task['perm'] ?? 'view';
+        if (!empty($task['url']) && $canView($item['module'], $taskPerm)) {
+            $actions[] = $task;
+        }
+    }
     $modulePaths = array_merge([$item['view']], !empty($item['create']) ? [$item['create']] : [], $item['pages'] ?? []);
     $item['active'] = $matchesModuleRoute($currentPath, $modulePaths);
     if (count($actions) === 1) {
@@ -136,9 +249,9 @@ foreach ($menuItems as $item) {
 }
 
 $adminLinks = [
-    ['title' => 'User Management', 'icon' => 'bi-person-gear', 'url' => '/modules/administration/users.php', 'module' => 'users'],
-    ['title' => 'Role Management', 'icon' => 'bi-shield-lock', 'url' => '/modules/administration/roles.php', 'module' => 'roles'],
-    ['title' => 'Permissions Matrix', 'icon' => 'bi-key', 'url' => '/modules/administration/permissions.php', 'module' => 'permissions'],
+    ['title' => 'User Management', 'icon' => 'bi-person-gear', 'url' => $withBase('/modules/administration/users.php'), 'module' => 'users'],
+    ['title' => 'Role Management', 'icon' => 'bi-shield-lock', 'url' => $withBase('/modules/administration/roles.php'), 'module' => 'roles'],
+    ['title' => 'Permissions Matrix', 'icon' => 'bi-key', 'url' => $withBase('/modules/administration/permissions.php'), 'module' => 'permissions'],
 ];
 $visibleAdminLinks = [];
 $adminIsActive = false;
@@ -250,7 +363,11 @@ foreach ($adminLinks as $link) {
         <?php if ($sidebarName !== '' || $sidebarRole !== ''): ?>
             <div class="kg-user">
                 <div class="kg-user-avatar" aria-hidden="true">
-                    <?= $sidebarInitials !== '' ? $escape($sidebarInitials) : '<i class="bi bi-person-fill"></i>' ?>
+                    <?php if ($sidebarInitials !== ''): ?>
+                        <?= $escape($sidebarInitials) ?>
+                    <?php else: ?>
+                        <i class="bi bi-person-fill"></i>
+                    <?php endif; ?>
                 </div>
                 <div class="kg-user-info">
                     <?php if ($sidebarName !== ''): ?><strong><?= $escape($sidebarName) ?></strong><?php endif; ?>
@@ -258,7 +375,7 @@ foreach ($adminLinks as $link) {
                 </div>
             </div>
         <?php endif; ?>
-        <a href="/logout.php" class="kg-logout"><i class="bi bi-box-arrow-right"></i><span>Sign Out</span></a>
+        <a href="<?= $escape($withBase('/logout.php')) ?>" class="kg-logout"><i class="bi bi-box-arrow-right"></i><span>Sign Out</span></a>
         <div class="kg-sidebar-version"><?= $escape($firmName) ?> &middot; &copy; <?= date('Y') ?></div>
     </div>
 </aside>

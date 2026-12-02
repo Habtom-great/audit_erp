@@ -2,38 +2,36 @@
 declare(strict_types=1);
 
 /**
-- ============================================================
-- HAB IT Solutions
-- File: modules/engagements/engagement_documents.php
-- Purpose: Track, edit, verify, and print/download engagement
--          records and working paper documents (ISQM 1 / ISA 220).
-- ============================================================
+ * ============================================================
+ * HAB IT Solutions
+ * File: modules/engagements/engagement_documents.php
+ * Purpose: Track, edit, verify, and print/download engagement
+ *          records and working paper documents (ISQM 1 / ISA 220).
+ * ============================================================
  */
-
 error_reporting(E_ALL);
 ini_set('display_errors', '0');
 ini_set('log_errors', '1');
 
-if (session_status() === PHP_SESSION_NONE) {
-    session_start();
-}
+// Initialize the central secure session first.
 
-require_once __DIR__ . '/../../config/database.php';
 require_once __DIR__ . '/../../includes/auth.php';
 require_login();
 
-if (!isset($conn) && isset($pdo)) {
-    $conn = $pdo;
-}
-if (!($conn instanceof PDO)) {
+require_once __DIR__ . '/../../config/database.php';
+require_once __DIR__ . '/../../includes/access_control.php';
+
+if (!isset($conn) || !($conn instanceof PDO)) {
+    error_log('HAB IT Solutions engagement_documents: PDO connection unavailable.');
     http_response_code(500);
-    exit('Database connection not initialized.');
+    exit('Database connection unavailable.');
 }
+
 $conn->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 
 function hab_doc_e($v): string
 {
-    return htmlspecialchars((string)($v ?? ''), ENT_QUOTES, 'UTF-8');
+    return htmlspecialchars((string)($v ?? ''), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 }
 
 function hab_doc_csrf(): string
@@ -44,15 +42,29 @@ function hab_doc_csrf(): string
     return $_SESSION['hab_csrf_token'];
 }
 
+function hab_doc_safe_ident(string $ident): ?string
+{
+    return preg_match('/^[A-Za-z0-9_]+$/', $ident) === 1 ? $ident : null;
+}
+
 function hab_doc_has_table(PDO $db, string $tableName): bool
 {
-    try {
-        $stmt = $db->prepare('SHOW TABLES LIKE ?');
-        $stmt->execute([$tableName]);
-        return (bool)$stmt->fetchColumn();
-    } catch (Throwable $e) {
-        error_log('HAB IT Solutions table check error (' . $tableName . '): ' . $e->getMessage());
+    $safeTable = hab_doc_safe_ident($tableName);
+    if ($safeTable === null) {
         return false;
+    }
+    try {
+        $db->query("SELECT 1 FROM `{$safeTable}` LIMIT 1");
+        return true;
+    } catch (Throwable $e) {
+        try {
+            $stmt = $db->prepare('SHOW TABLES LIKE ?');
+            $stmt->execute([$safeTable]);
+            return (bool)$stmt->fetchColumn();
+        } catch (Throwable $inner) {
+            error_log('HAB IT Solutions table check error (' . $safeTable . '): ' . $inner->getMessage());
+            return false;
+        }
     }
 }
 
@@ -61,9 +73,13 @@ function hab_doc_has_table(PDO $db, string $tableName): bool
  */
 function hab_doc_get_columns(PDO $db, string $tableName): array
 {
+    $safeTable = hab_doc_safe_ident($tableName);
+    if ($safeTable === null) {
+        return [];
+    }
     $cols = [];
     try {
-        $stmt = $db->query("SHOW COLUMNS FROM `{$tableName}`");
+        $stmt = $db->query("SHOW COLUMNS FROM `{$safeTable}`");
         foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
             if (!empty($row['Field'])) {
                 $actual = (string)$row['Field'];
@@ -71,7 +87,7 @@ function hab_doc_get_columns(PDO $db, string $tableName): array
             }
         }
     } catch (Throwable $e) {
-        error_log('HAB IT Solutions column check error (' . $tableName . '): ' . $e->getMessage());
+        error_log('HAB IT Solutions column check error (' . $safeTable . '): ' . $e->getMessage());
     }
     return $cols;
 }
@@ -501,7 +517,7 @@ require_once __DIR__ . '/../../includes/header-1.php';
     <?php if (!$hasDocsTable): ?>
         <div class="alert alert-warning py-2 mb-2">
             The <code>engagement_documents</code> table is not created yet. Run this SQL in MySQL to enable document tracking:
-            <pre class="mb-0 mt-1 small">CREATE TABLE engagement_documents (
+            <pre class="mb-0 mt-1 small">CREATE TABLE IF NOT EXISTS engagement_documents (
   doc_id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   engagement_id INT UNSIGNED NOT NULL,
   doc_type VARCHAR(80) NOT NULL,
@@ -601,6 +617,7 @@ require_once __DIR__ . '/../../includes/header-1.php';
                                     <?php
                                     $stLower = strtolower(trim($dr['doc_status']));
                                     $isVerified = in_array($stLower, ['verified', 'signed', 'approved', 'completed'], true);
+                                    $editCollapseId = 'editDoc' . (int)$dr['doc_id'];
                                     ?>
                                     <tr>
                                         <td><?= hab_doc_e($dr['doc_type']) ?></td>
@@ -630,7 +647,7 @@ require_once __DIR__ . '/../../includes/header-1.php';
                                             <?php endif; ?>
 
                                             <button type="button" class="btn btn-outline-secondary btn-sm"
-                                                    data-bs-toggle="collapse" data-bs-target="#editDoc<?= (int)$dr['doc_id'] ?>">
+                                                    data-bs-toggle="collapse" data-bs-target="#<?= hab_doc_e($editCollapseId) ?>">
                                                 Edit
                                             </button>
 
@@ -639,69 +656,52 @@ require_once __DIR__ . '/../../includes/header-1.php';
                                                 <input type="hidden" name="engagement_id" value="<?= (int)$engagementId ?>">
                                                 <input type="hidden" name="doc_id" value="<?= (int)$dr['doc_id'] ?>">
                                                 <button type="submit" name="delete_doc" value="1" class="btn btn-outline-danger btn-sm">
-                                                    <i class="bi bi-trash"></i>
+                                                    Delete
                                                 </button>
                                             </form>
                                         </td>
                                     </tr>
-                                    <tr class="collapse no-print" id="editDoc<?= (int)$dr['doc_id'] ?>">
+                                    <tr class="collapse no-print" id="<?= hab_doc_e($editCollapseId) ?>">
                                         <td colspan="6" class="bg-light">
-                                            <form method="POST" class="py-1">
+                                            <form method="POST" class="row g-2 align-items-end p-1">
                                                 <input type="hidden" name="csrf_token" value="<?= hab_doc_e($csrfToken) ?>">
                                                 <input type="hidden" name="engagement_id" value="<?= (int)$engagementId ?>">
                                                 <input type="hidden" name="doc_id" value="<?= (int)$dr['doc_id'] ?>">
-
-                                                <div class="d-flex flex-wrap align-items-end gap-2 mb-2">
-                                                    <div style="width: 190px;">
-                                                        <label class="field-label">Type</label>
-                                                        <select name="edit_doc_type" class="form-select form-select-sm">
-                                                            <?php foreach ($docTypes as $dtOpt): ?>
-                                                                <option value="<?= hab_doc_e($dtOpt) ?>" <?= $dr['doc_type'] === $dtOpt ? 'selected' : '' ?>>
-                                                                    <?= hab_doc_e($dtOpt) ?>
-                                                                </option>
-                                                            <?php endforeach; ?>
-                                                        </select>
-                                                    </div>
-
-                                                    <div style="flex: 1 1 200px;">
-                                                        <label class="field-label">Title</label>
-                                                        <input type="text" name="edit_doc_title" maxlength="180" class="form-control form-control-sm"
-                                                               value="<?= hab_doc_e($dr['doc_title']) ?>" required>
-                                                    </div>
-
-                                                    <div style="width: 155px;">
-                                                        <label class="field-label">Status</label>
-                                                        <select name="edit_doc_status" class="form-select form-select-sm">
-                                                            <?php foreach ($docStatuses as $stSel): ?>
-                                                                <option value="<?= hab_doc_e($stSel) ?>" <?= $dr['doc_status'] === $stSel ? 'selected' : '' ?>>
-                                                                    <?= hab_doc_e($stSel) ?>
-                                                                </option>
-                                                            <?php endforeach; ?>
-                                                        </select>
-                                                    </div>
-
-                                                    <div>
-                                                        <label class="field-label">Date</label>
-                                                        <input type="date" name="edit_doc_date" class="form-control form-control-sm eng-date"
-                                                               value="<?= hab_doc_e($dr['doc_date']) ?>">
-                                                    </div>
+                                                <div class="col-md-2">
+                                                    <label class="field-label">Type</label>
+                                                    <select name="edit_doc_type" class="form-select form-select-sm">
+                                                        <?php foreach ($docTypes as $dt): ?>
+                                                            <option value="<?= hab_doc_e($dt) ?>" <?= $dr['doc_type'] === $dt ? 'selected' : '' ?>><?= hab_doc_e($dt) ?></option>
+                                                        <?php endforeach; ?>
+                                                    </select>
                                                 </div>
-
-                                                <div class="d-flex flex-wrap align-items-end justify-content-between gap-2">
-                                                    <div class="d-flex flex-wrap align-items-end gap-2" style="flex: 1 1 380px;">
-                                                        <div style="flex: 1 1 170px;">
-                                                            <label class="field-label">Reference</label>
-                                                            <input type="text" name="edit_doc_reference" maxlength="255" class="form-control form-control-sm"
-                                                                   value="<?= hab_doc_e($dr['doc_reference']) ?>">
-                                                        </div>
-                                                        <div style="flex: 1 1 190px;">
-                                                            <label class="field-label">Notes</label>
-                                                            <input type="text" name="edit_notes" maxlength="250" class="form-control form-control-sm"
-                                                                   value="<?= hab_doc_e($dr['notes']) ?>">
-                                                        </div>
-                                                    </div>
+                                                <div class="col-md-3">
+                                                    <label class="field-label">Title</label>
+                                                    <input type="text" name="edit_doc_title" maxlength="180" class="form-control form-control-sm" value="<?= hab_doc_e($dr['doc_title']) ?>" required>
+                                                </div>
+                                                <div class="col-md-2">
+                                                    <label class="field-label">Status</label>
+                                                    <select name="edit_doc_status" class="form-select form-select-sm">
+                                                        <?php foreach ($docStatuses as $stOpt): ?>
+                                                            <option value="<?= hab_doc_e($stOpt) ?>" <?= $dr['doc_status'] === $stOpt ? 'selected' : '' ?>><?= hab_doc_e($stOpt) ?></option>
+                                                        <?php endforeach; ?>
+                                                    </select>
+                                                </div>
+                                                <div class="col-md-2">
+                                                    <label class="field-label">Date</label>
+                                                    <input type="date" name="edit_doc_date" class="form-control form-control-sm" value="<?= hab_doc_e($dr['doc_date']) ?>">
+                                                </div>
+                                                <div class="col-md-3">
+                                                    <label class="field-label">Reference</label>
+                                                    <input type="text" name="edit_doc_reference" maxlength="255" class="form-control form-control-sm" value="<?= hab_doc_e($dr['doc_reference']) ?>">
+                                                </div>
+                                                <div class="col-md-9">
+                                                    <label class="field-label">Notes</label>
+                                                    <input type="text" name="edit_notes" maxlength="250" class="form-control form-control-sm" value="<?= hab_doc_e($dr['notes']) ?>">
+                                                </div>
+                                                <div class="col-md-3 text-end">
                                                     <button type="submit" name="update_doc" value="1" class="btn btn-save btn-sm">
-                                                        Save Record Changes
+                                                        Update Record
                                                     </button>
                                                 </div>
                                             </form>
