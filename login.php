@@ -1,8 +1,6 @@
-
-kkkkkkkkkkk
 <?php
-ini_set('display_errors', '1');
-ini_set('display_startup_errors', '1');
+ini_set('display_errors', '0');
+ini_set('log_errors', '1');
 error_reporting(E_ALL);
 
 session_start();
@@ -56,7 +54,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['login'])) {
                 $_SESSION['email'] = $user['email'];
                 $_SESSION['role'] = $user['role_name'];
                 $_SESSION['logged_in'] = true;
-
+                $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
                 header("Location: modules/dashboard/index.php");
                 exit();
             }
@@ -113,7 +111,7 @@ body{font-family:'Poppins',sans-serif;background:linear-gradient(rgba(15,32,39,.
 <!-- LOGIN HEADER -->
 <div class="login-header">
 <div class="logo-icon"><i class="bi bi-shield-lock-fill"></i></div>
-<h2> KG Certified Audit Firm Adjhtdoc</h2>
+<h2> KG Certified Audit Firm </h2>
 <p>Secure Enterprise Resource Planning Platform</p>
 <div class="version-badge">Version 1.0</div>
 </div>

@@ -115,7 +115,7 @@ $charts = [
     <!-- Page header -->
     <div class="dash-head">
         <div>
-            <h1>Audit dashboard module /dashboard/index.php</h1>
+            <h1>Audit dashboard </h1>
             <p>Current position across engagements, risks and findings.</p>
         </div>
         <?php if ($isAdmin): ?>
